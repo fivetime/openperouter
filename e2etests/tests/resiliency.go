@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/openperouter/openperouter/api/v1alpha1"
@@ -27,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const resiliencyNetnsPath = "/var/run/netns/perouter"
@@ -76,11 +76,11 @@ var _ = Describe("Alpha: Named netns and kernel objects survive FRR crash", Orde
 			return openperouter.AreReady(routers)
 		}, 2*time.Minute, time.Second).ShouldNot(HaveOccurred())
 
-		routers.Dump(ginkgo.GinkgoWriter)
+		routers.Dump(GinkgoWriter)
 
 		err = Updater.Update(config.Resources{
 			Underlays: []v1alpha1.Underlay{
-				infra.Underlay,
+				infra.Underlay(infra.Default),
 			},
 		})
 		Expect(err).NotTo(HaveOccurred())
@@ -211,11 +211,21 @@ func allNodes(cs clientset.Interface) map[string]bool {
 // A DeferCleanup is NOT registered; callers are responsible for waiting on pod restart.
 func killFRREntrypoint(frrExec executor.Executor) {
 	GinkgoHelper()
-	psOut, err := frrExec.Exec("pgrep", "-f", "/sbin/tini -- /usr/lib/frr/docker-start")
-	Expect(err).NotTo(HaveOccurred(), "failed to find FRR entrypoint PID")
-	pids := strings.Split(strings.TrimSpace(psOut), "\n")
-	Expect(pids).NotTo(BeEmpty(), "FRR entrypoint PID should not be empty")
-	frrPID := strings.TrimSpace(pids[0])
+	// awk: in each line, search for the line starting with 'Name:'' and save the value to 'n'.
+	// If the value of n is 'tini' and if one of the lines starts with 'Pid:', print that value.
+	searchExpr := `awk '$1=="Name:" {n=$2}; $1=="Pid:" && n=="tini" {print $2}' /proc/*/status`
+
+	var frrPID string
+	Eventually(func(g Gomega) {
+		psOut, err := frrExec.Exec("/bin/bash", "-c", searchExpr)
+		g.Expect(err).NotTo(HaveOccurred(), "failed to find FRR entrypoint PID")
+
+		pids := strings.Split(strings.TrimSpace(psOut), "\n") // Always guaranteed to hold at the very least one empty elem.
+		frrPID = strings.TrimSpace(pids[0])
+		g.Expect(frrPID).NotTo(BeEmpty(), "FRR entrypoint PID should not be empty")
+	}, 10*time.Second, time.Second).Should(Succeed())
+
+	GinkgoWriter.Printf("killing PID %s\n", frrPID)
 	output, err := frrExec.Exec("kill", frrPID)
 	Expect(err).NotTo(HaveOccurred(), "failed to kill FRR process %q: %v", frrPID, output)
 }
@@ -266,11 +276,11 @@ var _ = Describe("Beta: Named netns auto-rebuilds after deletion", Ordered, func
 			return openperouter.AreReady(routers)
 		}, 2*time.Minute, time.Second).ShouldNot(HaveOccurred())
 
-		underlayWithGR := infra.Underlay.DeepCopy()
+		underlayWithGR := infra.Underlay(infra.Default)
 		underlayWithGR.Spec.GracefulRestart = &v1alpha1.GracefulRestartConfig{}
 
 		err = Updater.Update(config.Resources{
-			Underlays: []v1alpha1.Underlay{*underlayWithGR},
+			Underlays: []v1alpha1.Underlay{underlayWithGR},
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -560,21 +570,21 @@ var _ = Describe("Beta: Named netns auto-rebuilds after deletion", Ordered, func
 		urlStr := url.Format("http://%s/clientip", hostPort)
 
 		DeferCleanup(func() {
-			if !ginkgo.CurrentSpecReport().Failed() {
+			if !CurrentSpecReport().Failed() {
 				return
 			}
 			leafExec := executor.ForContainer(infra.KindLeaf)
 			out, err := leafExec.Exec("vtysh", "-c", "show bgp l2vpn evpn route type macip")
 			if err != nil {
-				ginkgo.GinkgoWriter.Printf("failed to dump leafkind Type-2 routes: %v\n", err)
+				GinkgoWriter.Printf("failed to dump leafkind Type-2 routes: %v\n", err)
 			} else {
-				ginkgo.GinkgoWriter.Printf("=== leafkind Type-2 EVPN routes ===\n%s\n", out)
+				GinkgoWriter.Printf("=== leafkind Type-2 EVPN routes ===\n%s\n", out)
 			}
 			out, err = leafExec.Exec("vtysh", "-c", "show evpn mac vni all")
 			if err != nil {
-				ginkgo.GinkgoWriter.Printf("failed to dump leafkind EVPN MACs: %v\n", err)
+				GinkgoWriter.Printf("failed to dump leafkind EVPN MACs: %v\n", err)
 			} else {
-				ginkgo.GinkgoWriter.Printf("=== leafkind EVPN MACs ===\n%s\n", out)
+				GinkgoWriter.Printf("=== leafkind EVPN MACs ===\n%s\n", out)
 			}
 		})
 
@@ -705,7 +715,7 @@ func (tr trafficTestResult) String() string {
 }
 
 func dumpUnderlayVeths(cs clientset.Interface, label string) {
-	w := ginkgo.GinkgoWriter
+	w := GinkgoWriter
 	w.Printf("=== DIAG [%s]: underlay veth state ===\n", label)
 
 	nodes, err := k8s.GetNodes(cs)
@@ -746,7 +756,7 @@ func dumpUnderlayVeths(cs clientset.Interface, label string) {
 }
 
 func dumpPreTrafficState(cs clientset.Interface, nodeName string) {
-	w := ginkgo.GinkgoWriter
+	w := GinkgoWriter
 
 	routerPods, err := openperouter.RouterPodsForNodes(cs, map[string]bool{nodeName: true})
 	if err != nil || len(routerPods) == 0 {
@@ -787,6 +797,43 @@ func dumpPreTrafficState(cs clientset.Interface, nodeName string) {
 
 var _ = Describe("Configuration Resiliency", Ordered, func() {
 	var cs clientset.Interface
+	var nodes []v1.Node
+
+	goodUnderlay := v1alpha1.Underlay{
+		ObjectMeta: metav1.ObjectMeta{Name: "underlay", Namespace: openperouter.Namespace},
+		Spec: v1alpha1.UnderlaySpec{
+			ASN: 64514,
+			Interfaces: []v1alpha1.UnderlayInterface{
+				{Type: "NetworkDevice", NetworkDevice: &v1alpha1.NetworkDevice{InterfaceName: "toswitch1"}},
+			},
+			Neighbors: []v1alpha1.Neighbor{
+				{ASN: new(int64(64512)), Address: new("192.168.11.2")},
+			},
+			TunnelEndpoint: &v1alpha1.TunnelEndpointConfig{CIDRs: []string{"100.65.0.0/24", "2001:db8:1234:5678::/64"}},
+			ISIS: &v1alpha1.ISISConfig{
+				BaseNet: "49.0001.0002.0003.0004.00", Level: new(int32(1)),
+				Interfaces: []v1alpha1.ISISInterface{{Name: "toswitch1", IPFamily: new(v1alpha1.IPFamilyIPv6)}},
+			},
+			SRV6: &v1alpha1.SRV6Config{Locator: v1alpha1.SRV6Locator{BasePrefix: "fd00:0:32::/48", Format: "usid-f3216"}},
+		},
+	}
+
+	goodL3VPN := v1alpha1.L3VPN{
+		ObjectMeta: metav1.ObjectMeta{Name: "good-vpn", Namespace: openperouter.Namespace},
+		Spec:       v1alpha1.L3VPNSpec{VRF: "good-vpn", RDAssignedNumber: 300, ImportRTs: []v1alpha1.RouteTarget{"64514:300"}},
+	}
+
+	goodPassthrough := v1alpha1.L3Passthrough{
+		ObjectMeta: metav1.ObjectMeta{Name: "good-pt", Namespace: openperouter.Namespace},
+		Spec: v1alpha1.L3PassthroughSpec{HostSession: v1alpha1.HostSession{
+			ASN: 64514, HostASN: new(int64(64515)), LocalCIDRs: []string{"192.169.10.0/24"},
+		}},
+	}
+
+	goodRawFRRConfig := v1alpha1.RawFRRConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "good-raw", Namespace: openperouter.Namespace},
+		Spec:       v1alpha1.RawFRRConfigSpec{RawConfig: "ip prefix-list selector-test seq 10 permit 10.111.0.0/16"},
+	}
 
 	goodL3VNI := v1alpha1.L3VNI{
 		ObjectMeta: metav1.ObjectMeta{
@@ -831,14 +878,18 @@ var _ = Describe("Configuration Resiliency", Ordered, func() {
 	}
 
 	BeforeAll(func() {
-		Expect(Updater.CleanAll()).To(Succeed())
-
+		var err error
 		cs = k8sclient.New()
+		nodes, err = k8s.GetNodes(cs)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(len(nodes)).To(BeNumerically(">=", 1), "Expected at least 1 node, but got fewer")
+
+		Expect(Updater.CleanAll()).To(Succeed())
 
 		Expect(openperouter.DisableWebhooksForNamespace(cs, openperouter.Namespace)).To(Succeed())
 
 		Expect(Updater.Update(config.Resources{
-			Underlays: []v1alpha1.Underlay{infra.Underlay},
+			Underlays: []v1alpha1.Underlay{infra.Underlay(infra.Default)},
 		})).To(Succeed())
 	})
 
@@ -861,9 +912,70 @@ var _ = Describe("Configuration Resiliency", Ordered, func() {
 		Expect(Updater.CleanButUnderlay()).To(Succeed())
 
 		Eventually(func(g Gomega) {
-			expectNodeCondition(g, infra.KindControlPlane, "Ready", metav1.ConditionTrue)
-			expectNodeCondition(g, infra.KindControlPlane, "Degraded", metav1.ConditionFalse)
+			expectNodeCondition(g, nodes[0].Name, "Ready", metav1.ConditionTrue)
+			expectNodeCondition(g, nodes[0].Name, "Degraded", metav1.ConditionFalse)
 		}, time.Minute, time.Second).Should(Succeed())
+	})
+
+	Context("when resources have invalid node selectors", func() {
+		AfterEach(func() {
+			dumpIfFails(cs)
+			badUnderlay := &v1alpha1.Underlay{ObjectMeta: metav1.ObjectMeta{
+				Name: "bad-underlay", Namespace: openperouter.Namespace,
+			}}
+			Expect(client.IgnoreNotFound(Updater.Client().Delete(context.Background(), badUnderlay))).To(Succeed())
+			Expect(Updater.Update(config.Resources{Underlays: []v1alpha1.Underlay{infra.Underlay(infra.Default)}})).To(Succeed())
+		})
+		It("should track resources with invalid node selectors in status", func() {
+			goodSelector := &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "kubernetes.io/hostname", Operator: metav1.LabelSelectorOpExists},
+			}}
+			badSelector := &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "kubernetes.io/hostname", Operator: "InvalidOp"},
+			}}
+			Expect(Updater.Update(config.Resources{
+				Underlays: []v1alpha1.Underlay{
+					withSelector(goodUnderlay, goodUnderlay.Name, goodSelector),
+					withSelector(goodUnderlay, "bad-underlay", badSelector),
+				},
+				L3VNIs: []v1alpha1.L3VNI{
+					withSelector(goodL3VNI, goodL3VNI.Name, goodSelector),
+					withSelector(goodL3VNI, "bad-l3", badSelector),
+				},
+				L2VNIs: []v1alpha1.L2VNI{
+					withSelector(goodL2VNI, goodL2VNI.Name, goodSelector),
+					withSelector(goodL2VNI, "bad-l2", badSelector),
+				},
+				L3VPNs: []v1alpha1.L3VPN{
+					withSelector(goodL3VPN, goodL3VPN.Name, goodSelector),
+					withSelector(goodL3VPN, "bad-vpn", badSelector),
+				},
+				L3Passthrough: []v1alpha1.L3Passthrough{
+					withSelector(goodPassthrough, goodPassthrough.Name, goodSelector),
+					withSelector(goodPassthrough, "bad-pt", badSelector),
+				},
+				RawFRRConfigs: []v1alpha1.RawFRRConfig{
+					withSelector(goodRawFRRConfig, goodRawFRRConfig.Name, goodSelector),
+					withSelector(goodRawFRRConfig, "bad-raw", badSelector),
+				},
+			})).To(Succeed())
+
+			wantFailures := []v1alpha1.FailedResource{
+				invalidSelectorFailure("Underlay", "bad-underlay"),
+				invalidSelectorFailure("L3VNI", "bad-l3"),
+				invalidSelectorFailure("L2VNI", "bad-l2"),
+				invalidSelectorFailure("L3VPN", "bad-vpn"),
+				invalidSelectorFailure("L3Passthrough", "bad-pt"),
+				invalidSelectorFailure("RawFRRConfig", "bad-raw"),
+			}
+			Eventually(func(g Gomega) {
+				status, err := openperouter.GetNodeStatus(Updater.Client(), nodes[0].Name)
+				g.Expect(err).To(Succeed())
+				g.Expect(status.Status.FailedResources).To(ConsistOf(wantFailures))
+				expectNodeCondition(g, nodes[0].Name, "Ready", metav1.ConditionFalse)
+				expectNodeCondition(g, nodes[0].Name, "Degraded", metav1.ConditionTrue)
+			}, 2*time.Minute, time.Second).Should(Succeed())
+		})
 	})
 
 	Context("when L3VNI and L2VNI have the same VNI number", func() {
@@ -874,7 +986,7 @@ var _ = Describe("Configuration Resiliency", Ordered, func() {
 			})).To(Succeed())
 
 			Eventually(func(g Gomega) {
-				status, err := openperouter.GetNodeStatus(Updater.Client(), infra.KindControlPlane)
+				status, err := openperouter.GetNodeStatus(Updater.Client(), nodes[0].Name)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(status.Status.FailedResources).To(HaveLen(1))
 				failed := status.Status.FailedResources[0]
@@ -883,8 +995,8 @@ var _ = Describe("Configuration Resiliency", Ordered, func() {
 				g.Expect(failed.Reason).To(Equal(v1alpha1.FailedResourceReasonValidationFailed))
 				g.Expect(failed.Message).To(ContainSubstring("duplicate vni"))
 
-				expectNodeCondition(g, infra.KindControlPlane, "Ready", metav1.ConditionFalse)
-				expectNodeCondition(g, infra.KindControlPlane, "Degraded", metav1.ConditionTrue)
+				expectNodeCondition(g, nodes[0].Name, "Ready", metav1.ConditionFalse)
+				expectNodeCondition(g, nodes[0].Name, "Degraded", metav1.ConditionTrue)
 			}, time.Minute, time.Second).Should(Succeed())
 		})
 	})
@@ -920,7 +1032,7 @@ var _ = Describe("Configuration Resiliency", Ordered, func() {
 			})).To(Succeed())
 
 			Eventually(func(g Gomega) {
-				status, err := openperouter.GetNodeStatus(Updater.Client(), infra.KindControlPlane)
+				status, err := openperouter.GetNodeStatus(Updater.Client(), nodes[0].Name)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(status.Status.FailedResources).To(HaveLen(2))
 
@@ -938,7 +1050,7 @@ var _ = Describe("Configuration Resiliency", Ordered, func() {
 				g.Expect(failedByName["cascade-l2"].Reason).To(Equal(v1alpha1.FailedResourceReasonDependencyFailed))
 				g.Expect(failedByName["cascade-l2"].Message).To(ContainSubstring(`referenced L3VNI "bad-rt-l3" not found`))
 
-				expectNodeCondition(g, infra.KindControlPlane, "Ready", metav1.ConditionFalse)
+				expectNodeCondition(g, nodes[0].Name, "Ready", metav1.ConditionFalse)
 			}, time.Minute, time.Second).Should(Succeed())
 		})
 	})
@@ -962,7 +1074,7 @@ var _ = Describe("Configuration Resiliency", Ordered, func() {
 			})).To(Succeed())
 
 			Eventually(func(g Gomega) {
-				status, err := openperouter.GetNodeStatus(Updater.Client(), infra.KindControlPlane)
+				status, err := openperouter.GetNodeStatus(Updater.Client(), nodes[0].Name)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(status.Status.FailedResources).To(HaveLen(1))
 				failed := status.Status.FailedResources[0]
@@ -971,7 +1083,7 @@ var _ = Describe("Configuration Resiliency", Ordered, func() {
 				g.Expect(failed.Reason).To(Equal(v1alpha1.FailedResourceReasonDependencyFailed))
 				g.Expect(failed.Message).To(ContainSubstring(`referenced L3VNI "nonexistent" not found`))
 
-				expectNodeCondition(g, infra.KindControlPlane, "Ready", metav1.ConditionFalse)
+				expectNodeCondition(g, nodes[0].Name, "Ready", metav1.ConditionFalse)
 			}, time.Minute, time.Second).Should(Succeed())
 		})
 	})
@@ -985,7 +1097,7 @@ var _ = Describe("Configuration Resiliency", Ordered, func() {
 			})).To(Succeed())
 
 			Eventually(func(g Gomega) {
-				status, err := openperouter.GetNodeStatus(Updater.Client(), infra.KindControlPlane)
+				status, err := openperouter.GetNodeStatus(Updater.Client(), nodes[0].Name)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(status.Status.FailedResources).To(HaveLen(1))
 				g.Expect(status.Status.FailedResources[0].Name).To(Equal("l2-conflict"))
@@ -1001,13 +1113,49 @@ var _ = Describe("Configuration Resiliency", Ordered, func() {
 			})).To(Succeed())
 
 			Eventually(func(g Gomega) {
-				status, err := openperouter.GetNodeStatus(Updater.Client(), infra.KindControlPlane)
+				status, err := openperouter.GetNodeStatus(Updater.Client(), nodes[0].Name)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(status.Status.FailedResources).To(BeEmpty())
 
-				expectNodeCondition(g, infra.KindControlPlane, "Ready", metav1.ConditionTrue)
-				expectNodeCondition(g, infra.KindControlPlane, "Degraded", metav1.ConditionFalse)
+				expectNodeCondition(g, nodes[0].Name, "Ready", metav1.ConditionTrue)
+				expectNodeCondition(g, nodes[0].Name, "Degraded", metav1.ConditionFalse)
 			}, time.Minute, time.Second).Should(Succeed())
 		})
 	})
 })
+
+func withSelector[T interface {
+	v1alpha1.Underlay | v1alpha1.L3VNI | v1alpha1.L2VNI |
+		v1alpha1.L3VPN | v1alpha1.L3Passthrough | v1alpha1.RawFRRConfig
+}](resource T, name string, selector *metav1.LabelSelector) T {
+	switch obj := any(&resource).(type) {
+	case *v1alpha1.Underlay:
+		obj.Name = name
+		obj.Spec.NodeSelector = selector
+	case *v1alpha1.L3VNI:
+		obj.Name = name
+		obj.Spec.NodeSelector = selector
+	case *v1alpha1.L2VNI:
+		obj.Name = name
+		obj.Spec.NodeSelector = selector
+	case *v1alpha1.L3VPN:
+		obj.Name = name
+		obj.Spec.NodeSelector = selector
+	case *v1alpha1.L3Passthrough:
+		obj.Name = name
+		obj.Spec.NodeSelector = selector
+	case *v1alpha1.RawFRRConfig:
+		obj.Name = name
+		obj.Spec.NodeSelector = selector
+	}
+	return resource
+}
+
+func invalidSelectorFailure(kind v1alpha1.FailedResourceKind, name string) v1alpha1.FailedResource {
+	return v1alpha1.FailedResource{
+		Kind:    kind,
+		Name:    name,
+		Reason:  v1alpha1.FailedResourceReasonValidationFailed,
+		Message: `invalid node selector: "InvalidOp" is not a valid label selector operator`,
+	}
+}

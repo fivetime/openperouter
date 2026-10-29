@@ -297,10 +297,8 @@ jobs:
       - name: Install kernel modules
         run: hack/install-kernel-modules.sh
 
-      # rp_filter is off on CI runners; enable it so kind nodes inherit a production-like default
-      - name: Enable rp_filter
+      - name: Log martians
         run: |
-          sudo sysctl -w net.ipv4.conf.default.rp_filter=1
           sudo sysctl -w net.ipv4.conf.default.log_martians=1
 
       # Kind nodes share the host's per-user inotify limits, including systemd and OVS.
@@ -374,12 +372,22 @@ jobs:
             kubectl -n openperouter-system wait --for=condition=Ready pods -l "component in (controller,router,nodemarker)" --timeout 300s;
           fi
 
+      - name: Make sure that sysctl settings are set correctly
+        run: |
+          if [[ $(sysctl net.ipv4.conf.default.rp_filter | awk '{print $NF}') != "1" ]]; then
+            echo "default rp_filter not set to 1"
+            exit 1
+          fi
+          if [[ $(sysctl net.ipv4.conf.all.rp_filter | awk '{print $NF}') != "1" ]]; then
+            echo "all rp_filter not set to 1"
+            exit 1
+          fi
 
       - name: Run e2e tests
         run: |
           if [ ${{ matrix.deployment }} = "systemdmode" ]; then
             export TEST_ARGS="--systemdmode"
-            export GINKGO_ARGS="--label-filter='!grout-only' --skip='North/south traffic after FRR container restart' --skip='Alpha: Named netns' --skip='Beta: Named netns'"
+            export GINKGO_ARGS="--label-filter='!grout-only && !podmode-only' --skip='North/south traffic after FRR container restart' --skip='Alpha: Named netns' --skip='Beta: Named netns'"
             make e2etests
           elif [ ${{ matrix.deployment }} = "hostmode-boot" ]; then
             make e2etests-hostmode-boot
@@ -534,6 +542,12 @@ jobs:
       - name: Install kernel modules
         run: hack/install-kernel-modules.sh
 
+      # Kind nodes share the host's per-user inotify limits, including systemd and OVS.
+      - name: Increase inotify limits
+        run: |
+          sudo sysctl -w fs.inotify.max_user_watches=524288
+          sudo sysctl -w fs.inotify.max_user_instances=512
+
       - name: Disable containerd image store
         run: |
           sudo bash -c 'cat > /etc/docker/daemon.json << EOF
@@ -579,12 +593,18 @@ jobs:
         run: sleep 60
 
       - name: Run scale tests
+        id: scale-tests
         run: |
           make scale-tests
 
       - name: Parse scale test report
-        if: ${{ always() }}
+        if: ${{ always() && steps.scale-tests.outcome != 'skipped' }}
         run: |
+          set -o pipefail
+          if [[ ! -f /tmp/kind_logs/e2etests_scale_suite_scale-report.json ]]; then
+            echo "::warning::Scale report not found; skipping summary generation"
+            exit 0
+          fi
           make parse-scale-report | tee /tmp/kind_logs/scale-test-summary.txt
 
       - name: Upload scale test report

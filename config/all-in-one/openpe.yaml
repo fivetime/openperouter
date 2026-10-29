@@ -228,6 +228,15 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
+              rdAssignedNumber:
+                description: |-
+                  rdAssignedNumber sets the Route Distinguisher's Assigned Number subfield.
+                  The Administrator subfield is the originating node's router ID, forming
+                  a Type 1 Route Distinguisher as defined in RFC4364.
+                format: int32
+                maximum: 65535
+                minimum: 1
+                type: integer
               routingDomain:
                 description: |-
                   routingDomain optionally attaches this L2VNI to a routing domain
@@ -671,6 +680,15 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
+              rdAssignedNumber:
+                description: |-
+                  rdAssignedNumber sets the Route Distinguisher's Assigned Number subfield.
+                  The Administrator subfield is the originating node's router ID, forming
+                  a Type 1 Route Distinguisher as defined in RFC4364.
+                format: int32
+                maximum: 65535
+                minimum: 1
+                type: integer
               underlayAddressFamily:
                 description: |-
                   underlayAddressFamily selects which VTEP address family to use for this VNI's
@@ -1193,6 +1211,7 @@ spec:
                       - L3VPN
                       - FrrConfiguration
                       - L3Passthrough
+                      - RawFRRConfig
                       type: string
                     message:
                       description: message human-readable failure description.
@@ -2679,7 +2698,6 @@ spec:
           httpGet:
             path: /healthz
             port: 9080
-          initialDelaySeconds: 15
           periodSeconds: 20
           timeoutSeconds: 10
         name: frr
@@ -2695,10 +2713,18 @@ spec:
             - SETGID
             - CHOWN
             - DAC_OVERRIDE
+            - KILL
             drop:
             - ALL
           seccompProfile:
             type: Unconfined
+        startupProbe:
+          failureThreshold: 24
+          httpGet:
+            path: /healthz
+            port: 9080
+          periodSeconds: 5
+          timeoutSeconds: 5
         volumeMounts:
         - mountPath: /var/run/frr
           name: frr-sockets
@@ -2721,7 +2747,6 @@ spec:
           httpGet:
             path: /healthz
             port: 9080
-          initialDelaySeconds: 15
           periodSeconds: 20
           timeoutSeconds: 10
         name: reloader
@@ -2734,7 +2759,6 @@ spec:
           httpGet:
             path: /readyz
             port: 9080
-          initialDelaySeconds: 5
           periodSeconds: 10
           timeoutSeconds: 10
         securityContext:
@@ -2746,6 +2770,13 @@ spec:
             type: spc_t
           seccompProfile:
             type: RuntimeDefault
+        startupProbe:
+          failureThreshold: 24
+          httpGet:
+            path: /healthz
+            port: 9080
+          periodSeconds: 5
+          timeoutSeconds: 5
         volumeMounts:
         - mountPath: /etc/frr
           name: frrconfig

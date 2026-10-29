@@ -135,7 +135,7 @@ BRANCH = $(shell git rev-parse --abbrev-ref HEAD)
 .PHONY: docker-build
 docker-build: ## Build docker image with the manager.
 	@if [ "$(CONTAINER_ENGINE)" = "podman" ]; then \
-		sudo $(CONTAINER_ENGINE) build  -t ${IMG} -f ${DOCKERFILE} .; \
+		sudo $(CONTAINER_ENGINE) build  -t ${IMG} -f ${DOCKERFILE} --security-opt label=disable .; \
 	else \
 		$(CONTAINER_ENGINE) build -t ${IMG} -f ${DOCKERFILE} .; \
 	fi
@@ -481,11 +481,14 @@ generate-all-in-one: manifests kustomize ## Create manifests
 	cd config/pods && $(KUSTOMIZE) edit set image controller=${IMG}
 	cd config/pods && $(KUSTOMIZE) edit set namespace $(NAMESPACE)
 
+	# openpe.yaml is the only generated manifest: delete anything else so that
+	# check-generated fails when a branch brings back a removed one.
+	find config/all-in-one -type f ! -name openpe.yaml -delete
 	$(KUSTOMIZE) build config/default > config/all-in-one/openpe.yaml
 
 .PHONY: helm-docs
 helm-docs:
-	$(CONTAINER_ENGINE) run --rm -v $$(pwd):/app:Z -w /app jnorwood/helm-docs:$(HELM_DOCS_VERSION) helm-docs
+	$(CONTAINER_ENGINE) run --rm -v $$(pwd):/app:Z -w /app docker.io/jnorwood/helm-docs:$(HELM_DOCS_VERSION) helm-docs
 
 .PHONY: api-docs
 api-docs: crd-ref-docs
@@ -713,10 +716,12 @@ grout-set-csv-values:
 	sed -i 's|quay.io/openperouter/router:main$$|quay.io/openperouter/router:main-grout|g' $(CSV_FILE)
 	sed -i '/name: GROUT_TEST_MODE/{n;s|value: "false"|value: "true"|}' $(CSV_FILE)
 	sed -i '/name: GROUT_TAP_UNDERLAY/{n;s|value: "false"|value: "true"|}' $(CSV_FILE)
+	sed -i '/name: GROUT_MAX_MTU/{n;s|value: "0"|value: "9500"|}' $(CSV_FILE)
 
 .PHONY: grout-deploy-helm
 grout-deploy-helm: IMG_TAG=main-grout
-grout-deploy-helm: HELM_ARGS=--set openperouter.datapath=grout --set openperouter.grout.testMode=true --set openperouter.grout.tapUnderlay=true
+grout-deploy-helm: HELM_ARGS=--set openperouter.datapath=grout --set openperouter.grout.testMode=true \
+	--set openperouter.grout.tapUnderlay=true --set openperouter.grout.maxMTU=9500
 grout-deploy-helm: helm kind deploy-cluster load-on-kind deploy-helm
 
 .PHONY: grout-docker-build
