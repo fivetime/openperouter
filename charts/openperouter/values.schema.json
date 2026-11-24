@@ -167,7 +167,7 @@
           },
           "priorityClassName": {
             "type": "string",
-            "description": "Priority class name for the controller pods.",
+            "description": "Priority class for all openperouter pods (router, controller, nodemarker, hostbridge).",
             "default": ""
           },
           "affinity": {
@@ -354,11 +354,16 @@
             "default": {
               "image": {
                 "repository": "quay.io/frrouting/frr",
-                "tag": "10.6.0"
+                "tag": "10.7.1"
               },
               "resources": {},
               "reloader": {}
             }
+          },
+          "routerMACPrefix": {
+            "type": "string",
+            "description": "MAC prefix combined with each node index to generate the shared L3VNI router MAC. Empty preserves existing bridge MAC behavior.",
+            "default": ""
           },
           "datapath": {
             "type": "string",

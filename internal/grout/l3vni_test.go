@@ -4,24 +4,132 @@ package grout
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"strings"
 	"testing"
 
 	"github.com/openperouter/openperouter/internal/hostnetwork"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestSetupL3VNIRouterMAC(t *testing.T) {
+	const mac = "02:00:00:00:00:2a"
+	const base = "grcli --err-exit --json --socket sock "
+	const vxlanInfo = `{"vni":{vni},"local":"10.0.0.1","dst_port":4789,"vrf":"red","mac":"{currentMAC}"}`
+	failure := errors.New("cannot set MAC")
+	tests := []struct {
+		name                  string
+		currentMAC            string
+		expectedMAC           string
+		expectedGrcliCommands []cmdCall
+		wantError             error
+	}{
+		{
+			name:        "new VXLANs",
+			expectedMAC: mac,
+			expectedGrcliCommands: []cmdCall{
+				{cmd: base + "interface show name red", output: `{"name":"red","type":"vrf"}`},
+				{
+					cmd:    base + "interface show name vni{vni}",
+					output: interfaceNotFoundOutput,
+					err:    errors.New("exit status 1"),
+				},
+				{
+					cmd: base + "interface add vxlan vni{vni} vni {vni} local 10.0.0.1 " +
+						"dst_port 4789 vrf red encap_vrf main",
+				},
+				{cmd: base + "interface show name vni{vni}", output: vxlanInfo},
+				{cmd: base + "interface set vxlan vni{vni} mac 02:00:00:00:00:2a"},
+			},
+		},
+		{
+			name:        "matching MAC",
+			currentMAC:  mac,
+			expectedMAC: mac,
+			expectedGrcliCommands: []cmdCall{
+				{cmd: base + "interface show name red", output: `{"name":"red","type":"vrf"}`},
+				{cmd: base + "interface show name vni{vni}", output: vxlanInfo},
+				{cmd: base + "interface show name vni{vni}", output: vxlanInfo},
+			},
+		},
+		{
+			name:        "restore drift",
+			currentMAC:  "02:ff:ff:ff:ff:ff",
+			expectedMAC: mac,
+			expectedGrcliCommands: []cmdCall{
+				{cmd: base + "interface show name red", output: `{"name":"red","type":"vrf"}`},
+				{cmd: base + "interface show name vni{vni}", output: vxlanInfo},
+				{cmd: base + "interface show name vni{vni}", output: vxlanInfo},
+				{cmd: base + "interface set vxlan vni{vni} mac 02:00:00:00:00:2a"},
+			},
+		},
+		{
+			name:       "omitted prefix",
+			currentMAC: "02:ff:ff:ff:ff:ff",
+			expectedGrcliCommands: []cmdCall{
+				{cmd: base + "interface show name red", output: `{"name":"red","type":"vrf"}`},
+				{cmd: base + "interface show name vni{vni}", output: vxlanInfo},
+			},
+		},
+		{
+			name:        "set failure",
+			currentMAC:  "02:ff:ff:ff:ff:ff",
+			expectedMAC: mac,
+			expectedGrcliCommands: []cmdCall{
+				{cmd: base + "interface show name red", output: `{"name":"red","type":"vrf"}`},
+				{cmd: base + "interface show name vni{vni}", output: vxlanInfo},
+				{cmd: base + "interface show name vni{vni}", output: vxlanInfo},
+				{cmd: base + "interface set vxlan vni{vni} mac 02:00:00:00:00:2a", err: failure},
+			},
+			wantError: failure,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			original := execCmd
+			t.Cleanup(func() { execCmd = original })
+			var routerMAC net.HardwareAddr
+			if tt.expectedMAC != "" {
+				var err error
+				routerMAC, err = net.ParseMAC(tt.expectedMAC)
+				require.NoError(t, err)
+			}
+			for _, vni := range []int32{100, 200} {
+				calls := tt.expectedGrcliCommands
+				replacer := strings.NewReplacer("{vni}", fmt.Sprint(vni), "{currentMAC}", tt.currentMAC)
+				next := 0
+				execCmd = func(ctx context.Context, command string, args ...string) ([]byte, error) {
+					require.Less(t, next, len(calls), "unexpected command: %s %v", command, args)
+					call := calls[next]
+					next++
+					require.Equal(t, replacer.Replace(call.cmd), command+" "+strings.Join(args, " "))
+					return []byte(replacer.Replace(call.output)), call.err
+				}
+				err := SetupL3VNI(context.Background(), NewClient("sock"), hostnetwork.L3VNIParams{
+					VNIParams: hostnetwork.VNIParams{VNI: vni, VRF: "red", VTEPIP: "10.0.0.1/32"},
+					RouterMAC: routerMAC,
+				})
+				require.ErrorIs(t, err, tt.wantError)
+				require.Equal(t, len(calls), next, "missing grcli commands for VNI %d", vni)
+			}
+		})
+	}
+}
 
 func TestFindStaleVNIs(t *testing.T) {
 	tests := []struct {
 		name       string
 		ifaces     []groutInterface
-		configured map[int32]bool
+		configured map[int32]struct{}
 		expected   []int32
 	}{
 		{
 			name:       "no interfaces",
 			ifaces:     nil,
-			configured: map[int32]bool{},
+			configured: map[int32]struct{}{},
 			expected:   nil,
 		},
 		{
@@ -30,7 +138,7 @@ func TestFindStaleVNIs(t *testing.T) {
 				{Name: "vni100", Type: "vxlan"},
 				{Name: "vni200", Type: "vxlan"},
 			},
-			configured: map[int32]bool{100: true, 200: true},
+			configured: map[int32]struct{}{100: {}, 200: {}},
 			expected:   nil,
 		},
 		{
@@ -39,7 +147,7 @@ func TestFindStaleVNIs(t *testing.T) {
 				{Name: "vni100", Type: "vxlan"},
 				{Name: "vni200", Type: "vxlan"},
 			},
-			configured: map[int32]bool{100: true},
+			configured: map[int32]struct{}{100: {}},
 			expected:   []int32{200},
 		},
 		{
@@ -49,7 +157,7 @@ func TestFindStaleVNIs(t *testing.T) {
 				{Name: "bridge100", Type: "bridge"},
 				{Name: "vni100", Type: "vxlan"},
 			},
-			configured: map[int32]bool{},
+			configured: map[int32]struct{}{},
 			expected:   []int32{100},
 		},
 		{
@@ -59,7 +167,7 @@ func TestFindStaleVNIs(t *testing.T) {
 				{Name: "vni200", Type: "vxlan"},
 				{Name: "vni300", Type: "vxlan"},
 			},
-			configured: map[int32]bool{},
+			configured: map[int32]struct{}{},
 			expected:   []int32{100, 200, 300},
 		},
 		{
@@ -68,7 +176,7 @@ func TestFindStaleVNIs(t *testing.T) {
 				{Name: "vni100", Type: "bridge"},
 				{Name: "vni200", Type: "vxlan"},
 			},
-			configured: map[int32]bool{},
+			configured: map[int32]struct{}{},
 			expected:   []int32{200},
 		},
 		{
@@ -77,7 +185,7 @@ func TestFindStaleVNIs(t *testing.T) {
 				{Name: "vni100extra", Type: "vxlan"},
 				{Name: "vni200", Type: "vxlan"},
 			},
-			configured: map[int32]bool{},
+			configured: map[int32]struct{}{},
 			expected:   []int32{200},
 		},
 	}
@@ -144,14 +252,14 @@ func TestFindStaleVRFs(t *testing.T) {
 func TestLinkPairNamesFromVNI(t *testing.T) {
 	result := linkPairFromVNI(100)
 	assert.Equal(t, hostnetwork.VethNames{
-		HostSide:      "host-100",
-		NamespaceSide: "pe-100",
+		HostSide:      "host-e-100",
+		NamespaceSide: "pe-e-100",
 	}, result)
 
 	result = linkPairFromVNI(42)
 	assert.Equal(t, hostnetwork.VethNames{
-		HostSide:      "host-42",
-		NamespaceSide: "pe-42",
+		HostSide:      "host-e-42",
+		NamespaceSide: "pe-e-42",
 	}, result)
 }
 

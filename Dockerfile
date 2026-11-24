@@ -1,4 +1,4 @@
-ARG FRR_IMAGE=quay.io/frrouting/frr:10.6.0
+ARG FRR_IMAGE=quay.io/frrouting/frr:10.7.1
 # fivetime/container-networking-plugins branch vlan-optional-ipam: upstream main plus "vlan: make
 # IPAM optional for L2-only interfaces", pending in containernetworking/plugins.
 ARG CNI_PLUGINS_REPO=https://github.com/fivetime/container-networking-plugins.git
@@ -78,10 +78,10 @@ COPY systemdmode/frrconfig/daemons /etc/frr/daemons
 COPY systemdmode/frrconfig/vtysh.conf /etc/frr/vtysh.conf
 COPY systemdmode/frrconfig/frr.conf /etc/frr/frr.conf
 
-# Hack for https://github.com/FRRouting/frr/issues/20355
-#          https://github.com/FRRouting/frr/pull/20378 
-COPY 0001-Revert-tools-Allow-deleting-of-interfaces.patch .
+# Hack for https://github.com/FRRouting/frr/issues/23383
+#          https://github.com/FRRouting/frr/pull/23382
+COPY 0001-tools-frr-reload.py-fix-double-deletion-of-segment-r.patch .
 RUN apk update && apk add patch
-RUN patch /usr/lib/frr/frr-reload.py 0001-Revert-tools-Allow-deleting-of-interfaces.patch
+RUN patch /usr/lib/frr/frr-reload.py 0001-tools-frr-reload.py-fix-double-deletion-of-segment-r.patch
 
 ENTRYPOINT ["/controller"]

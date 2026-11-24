@@ -295,7 +295,7 @@ func TestParseChartWithGroutEnabled(t *testing.T) {
 						env[e.Name] = e.Value
 					}
 					g.Expect(env["GROUT_SOCK_PATH"]).To(Equal("/var/run/grout/grout.sock"))
-					g.Expect(env["GROUT_MEMPOOL_CHUNK_SIZE"]).To(Equal("4095"))
+					g.Expect(env["GROUT_MEMPOOL_CHUNK_SIZE"]).To(Equal("16384"))
 					g.Expect(env["GROUT_PORT_QUEUE_SIZE"]).To(Equal("128"))
 					g.Expect(env).ToNot(HaveKey("GROUT_FIB4_ALGORITHM"))
 					g.Expect(env).ToNot(HaveKey("GROUT_FIB6_ALGORITHM"))
@@ -638,6 +638,50 @@ func TestParseChartWithMaxReconcileBackoff(t *testing.T) {
 				return
 			}
 			g.Expect(backoffArgs).To(Equal([]string{tt.wantArg}))
+		})
+	}
+}
+
+func TestParseChartWithRouterMACPrefix(t *testing.T) {
+	tests := []struct {
+		name     string
+		prefix   *string
+		wantArgs []string
+	}{
+		{name: "unset"},
+		{name: "empty", prefix: new("")},
+		{name: "configured", prefix: new("02:00:00:00:00:00/32"),
+			wantArgs: []string{"--router-mac-prefix=02:00:00:00:00:00/32"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			chart, err := NewChart(testChartPath, openperouterChartName, openperouterTestNamespace)
+			g.Expect(err).To(Succeed())
+			resource := &operatorapi.OpenPERouter{
+				Spec: operatorapi.OpenPERouterSpec{RouterMACPrefix: tt.prefix},
+			}
+			objects, err := chart.Objects(defaultEnvConfig, resource)
+			g.Expect(err).To(Succeed())
+			var prefixArgs []string
+			controllerFound := false
+			for _, obj := range objects {
+				if obj.GetKind() != daemonSetKind || obj.GetName() != controllerDaemonSetName {
+					continue
+				}
+				controllerFound = true
+				var controller appsv1.DaemonSet
+				g.Expect(runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), &controller)).To(Succeed())
+				for _, container := range controller.Spec.Template.Spec.Containers {
+					for _, arg := range container.Args {
+						if strings.HasPrefix(arg, "--router-mac-prefix=") {
+							prefixArgs = append(prefixArgs, arg)
+						}
+					}
+				}
+			}
+			g.Expect(controllerFound).To(BeTrue())
+			g.Expect(prefixArgs).To(Equal(tt.wantArgs))
 		})
 	}
 }
