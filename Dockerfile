@@ -1,20 +1,18 @@
 ARG FRR_IMAGE=quay.io/frrouting/frr:10.7.1
-# fivetime/container-networking-plugins branch vlan-optional-ipam: upstream main plus "vlan: make
-# IPAM optional for L2-only interfaces", pending in containernetworking/plugins.
-ARG CNI_PLUGINS_REPO=https://github.com/fivetime/container-networking-plugins.git
-ARG CNI_PLUGINS_VERSION=6e885331a1d724de43162818fbdda246e40923df
+# containernetworking/plugins v1.10.0: the first release where the vlan plugin
+# accepts a configuration without IPAM (containernetworking/plugins#1302).
+ARG CNI_PLUGINS_VERSION=4c10b2c33ccb476edab5dcc4bf58c090177d6ca3
 
 # Build CNI plugin binaries
 FROM golang:1.26.10 AS cni-plugins-builder
 
-ARG CNI_PLUGINS_REPO
 ARG CNI_PLUGINS_VERSION
 ARG TARGETOS
 ARG TARGETARCH
 
 WORKDIR /cni-plugins
 RUN git init && \
-    git remote add origin ${CNI_PLUGINS_REPO} && \
+    git remote add origin https://github.com/containernetworking/plugins.git && \
     git fetch --depth 1 origin ${CNI_PLUGINS_VERSION} && \
     git checkout FETCH_HEAD
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} ./build_linux.sh \
