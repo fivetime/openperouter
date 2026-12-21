@@ -32,11 +32,18 @@ var GroutOnly = ginkgo.Label("grout-only")
 // into the router pod's containers, and is excluded by the systemd lane.
 var PodModeOnly = ginkgo.Label("podmode-only")
 
+// OperatorOnly are tests that only run when the OpenPERouter is deployed via
+// its operator.
+var OperatorOnly = ginkgo.Label("operator-only")
+
+// NonOperatorOnly are tests that only run when the OpenPERouter is not deployed via
+// its operator.
+var NonOperatorOnly = ginkgo.Label("non-operator-only")
+
 func dumpIfFails(cs clientset.Interface, additionalNamespaces ...string) {
-	if HostMode || GroutMode {
+	if GroutMode {
 		triage.DumpIfFails(cs, triage.Config{
 			ReportPath:           ReportPath,
-			HostMode:             HostMode,
 			GroutMode:            GroutMode,
 			InspectReporter:      InspectReporter,
 			AdditionalNamespaces: additionalNamespaces,

@@ -5,6 +5,7 @@ package qemu_e2e
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -19,6 +20,7 @@ import (
 	"github.com/openperouter/openperouter/e2etests/pkg/openperouter"
 	"github.com/openperouter/openperouter/e2etests/pkg/validate"
 	"github.com/openperouter/openperouter/e2etests/pkg/workloads"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
 )
@@ -45,6 +47,7 @@ var trunkVFNetdev = fmt.Sprintf("%sv%d", emulatedPF, trunkVFIndex)
 var _ = Describe("SR-IOV L2Trunk", Ordered, QEMUSupport, GroutSupport, func() {
 	var cs clientset.Interface
 	var routers openperouter.Routers
+	var nodes []corev1.Node
 	// trunkVFPCIAddress maps each node to the PCI address of its trunk VF.
 	trunkVFPCIAddress := map[string]string{}
 
@@ -129,7 +132,8 @@ var _ = Describe("SR-IOV L2Trunk", Ordered, QEMUSupport, GroutSupport, func() {
 				Type:  v1alpha1.RoutingDomainTypeL3VNI,
 				L3VNI: &v1alpha1.L3VNIReference{Name: l3vniRed.Name},
 			},
-			GatewayIPs: []string{"10.130.0.1/24"},
+			// Keep the tenant subnet outside the cluster pod network.
+			GatewayIPs: []string{"10.140.0.1/24"},
 			HostMaster: &v1alpha1.HostMaster{
 				Type: v1alpha1.LinuxBridge,
 				LinuxBridge: &v1alpha1.LinuxBridgeConfig{
@@ -148,6 +152,12 @@ var _ = Describe("SR-IOV L2Trunk", Ordered, QEMUSupport, GroutSupport, func() {
 		routers, err = openperouter.Get(cs, false)
 		Expect(err).To(Succeed())
 		routers.Dump(GinkgoWriter)
+
+		allNodes, err := k8s.GetNodes(cs)
+		Expect(err).To(Succeed())
+		nodes, err = k8s.NodesWithLabel(allNodes, openperouter.InstrumentedNodesLabel)
+		Expect(err).To(Succeed())
+		Expect(nodes).NotTo(BeEmpty(), "no nodes match instrumented node label selector %q", openperouter.InstrumentedNodesLabel)
 
 		// The trunk VF loses its netdev once bound to vfio-pci, so its PCI
 		// address is read before the trunk is created.
@@ -223,22 +233,20 @@ var _ = Describe("SR-IOV L2Trunk", Ordered, QEMUSupport, GroutSupport, func() {
 				expectBoundToVFIO(g, router, pciAddr)
 			}, 2*time.Minute, time.Second).Should(Succeed(), "router %s, port %s", router.Name(), portName)
 		}
-		openperouter.AssertNodesStatusReady(Updater.Client())
+		openperouter.AssertNodesStatusReady(Updater.Client(), nodes)
 	})
 
 	It("should connect the workload VFs on the same VLAN through the trunk", func() {
-		// Each pod gets its own VF, so that same-VNI traffic crosses the
-		// emulated embedded switch instead of staying inside the node.
+		// Each pod gets its own VF to exercise the emulated embedded switch.
+		node := openperouter.FirstRouterNode(routers)
 		pods := []workloads.L2VNIPod{
-			{Name: "tenant-a-1", VNI: l2vniA, IP: "10.110.0.10/24", NADMaster: vlan33VF1},
-			{Name: "tenant-a-2", VNI: l2vniA, IP: "10.110.0.11/24", NADMaster: vlan33VF2},
-			{Name: "tenant-b-1", VNI: l2vniB, IP: "10.120.0.10/24", NADMaster: vlan44VF1},
-			{Name: "tenant-b-2", VNI: l2vniB, IP: "10.120.0.11/24", NADMaster: vlan44VF2},
+			{Name: "tenant-a-1", NodeName: node, VNI: l2vniA, IP: "10.110.0.10/24", NADMaster: vlan33VF1},
+			{Name: "tenant-a-2", NodeName: node, VNI: l2vniA, IP: "10.110.0.11/24", NADMaster: vlan33VF2},
+			{Name: "tenant-b-1", NodeName: node, VNI: l2vniB, IP: "10.120.0.10/24", NADMaster: vlan44VF1},
+			{Name: "tenant-b-2", NodeName: node, VNI: l2vniB, IP: "10.120.0.11/24", NADMaster: vlan44VF2},
 		}
 
-		// The pods share their L2 segments across nodes, so they all run
-		// on a single node to avoid address conflicts.
-		executors := workloads.CreateL2VNIPods(cs, l2trunkTestNS, openperouter.FirstRouterNode(routers), pods)
+		executors := workloads.CreateL2VNIPods(cs, l2trunkTestNS, pods)
 
 		for _, from := range pods {
 			By(fmt.Sprintf("pinging the gateway of VNI %d from %s", from.VNI.Spec.VNI, from.Name))
@@ -254,14 +262,22 @@ var _ = Describe("SR-IOV L2Trunk", Ordered, QEMUSupport, GroutSupport, func() {
 		}
 	})
 
-	It("should route between a tap-attached L2VNI and a trunk-attached L2VNI in the same L3VNI", func() {
+	It("should route between tap and trunk workloads on different nodes through the same L3VNI", func() {
+		var nodeNames []string
+		for router := range routers.GetExecutors() {
+			nodeNames = append(nodeNames, router.NodeName())
+		}
+		slices.Sort(nodeNames)
+		nodeNames = slices.Compact(nodeNames)
+		Expect(len(nodeNames)).To(BeNumerically(">=", 2), "cross-node traffic requires at least two router nodes")
+
 		By("adding the tap-attached L2VNI to the same L3VNI as the trunked ones")
 		Expect(Updater.Update(config.Resources{
 			L3VNIs:   []v1alpha1.L3VNI{l3vniRed},
 			L2Trunks: []v1alpha1.L2Trunk{trunk},
 			L2VNIs:   []v1alpha1.L2VNI{l2vniA, l2vniB, l2vniC},
 		})).To(Succeed())
-		openperouter.AssertNodesStatusReady(Updater.Client())
+		openperouter.AssertNodesStatusReady(Updater.Client(), nodes)
 
 		By("advertising the external red subnet from leafA as a Type-5 route")
 		Expect(infra.LeafAConfig.RedistributeConnected()).To(Succeed())
@@ -272,13 +288,11 @@ var _ = Describe("SR-IOV L2Trunk", Ordered, QEMUSupport, GroutSupport, func() {
 		// VFs. The trunk pod gets a fresh IP to avoid colliding with the pods
 		// left over by the previous spec.
 		pods := []workloads.L2VNIPod{
-			{Name: "tenant-c-tap", VNI: l2vniC, IP: "10.130.0.10/24", NADMaster: workloads.HostBridgeName(l2vniC.Spec.VNI)},
-			{Name: "tenant-a-trunk", VNI: l2vniA, IP: "10.110.0.12/24", NADMaster: vlan33VF1},
+			{Name: "tenant-c-tap", NodeName: nodeNames[0], VNI: l2vniC, IP: "10.140.0.10/24", NADMaster: workloads.HostBridgeName(l2vniC.Spec.VNI)},
+			{Name: "tenant-a-trunk", NodeName: nodeNames[1], VNI: l2vniA, IP: "10.110.0.12/24", NADMaster: vlan33VF1},
 		}
 
-		// The pods share their L2 segments across nodes, so they all run
-		// on a single node to avoid address conflicts.
-		executors := workloads.CreateL2VNIPods(cs, l2trunkTestNS, openperouter.FirstRouterNode(routers), pods)
+		executors := workloads.CreateL2VNIPods(cs, l2trunkTestNS, pods)
 
 		for _, p := range pods {
 			By(fmt.Sprintf("pinging the gateway of VNI %d from %s", p.VNI.Spec.VNI, p.Name))
@@ -317,6 +331,6 @@ var _ = Describe("SR-IOV L2Trunk", Ordered, QEMUSupport, GroutSupport, func() {
 				g.Expect(grout.EmulatedVFPCIAddress(nodeExec, trunkVFNetdev)).To(Equal(pciAddr))
 			}, 2*time.Minute, time.Second).Should(Succeed(), "router %s, port %s", router.Name(), portName)
 		}
-		openperouter.AssertNodesStatusReady(Updater.Client())
+		openperouter.AssertNodesStatusReady(Updater.Client(), nodes)
 	})
 })

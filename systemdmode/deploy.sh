@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-QUADLET_DIR="/etc/containers/systemd"
+ROUTER_IMAGE="${ROUTER_IMAGE:-quay.io/openperouter/router:main}"
 
 source "$SCRIPT_DIR/../clab/common.sh"
 
@@ -40,32 +40,36 @@ load_image_to_node() {
     return 1
 }
 
-update_and_restart_routerpod() {
-    local NODE="$1"
-    local ROUTER_IMAGE="quay.io/openperouter/router:main"
+verify_grout_tap() {
+    local node="$1"
 
-    log_info "  Updating routerpod images..."
-    load_image_to_node "$NODE" "$ROUTER_IMAGE"
-
-    log_info "  Restarting routerpod services..."
-    if ! $CONTAINER_ENGINE_CLI exec "$NODE" systemctl restart routerpod-pod.service; then
-        log_error "Failed to restart routerpod-pod.service on $NODE"
-        return 1
-    fi
-}
-
-update_and_restart_controllerpod() {
-    local NODE="$1"
-    local ROUTER_IMAGE="quay.io/openperouter/router:main"
-
-    log_info "  Updating controllerpod images..."
-    load_image_to_node "$NODE" "$ROUTER_IMAGE"
-
-    log_info "  Restarting controllerpod services..."
-    if ! $CONTAINER_ENGINE_CLI exec "$NODE" systemctl restart controllerpod-pod.service; then
-        log_error "Failed to restart controllerpod-pod.service on $NODE"
-        return 1
-    fi
+    $CONTAINER_ENGINE_CLI exec "$node" podman inspect grout | jq -e --arg image "$ROUTER_IMAGE" '
+        .[0] |
+        .ImageName == $image and
+        (.Args | index("--test-mode") != null and index("--verbose") != null and
+            index("--socket-mode") != null and index("0660") != null and
+            index("--socket-owner") != null and index("root:frrvty") != null) and
+        ([
+            "GROUT_FIB4_ALGORITHM=DUMMY",
+            "GROUT_FIB6_ALGORITHM=DUMMY",
+            "GROUT_MAX_MTU=9500",
+            "GROUT_SOCK_PATH=/var/run/grout/grout.sock",
+            "GROUT_OVERRIDE_RP_FILTER=true",
+            "GROUT_MAX_IFACES=128",
+            "GROUT_MEMPOOL_CHUNK_SIZE=16384",
+            "GROUT_MAX_NEXTHOPS=4096",
+            "GROUT_MAX_ROUTES=4096",
+            "GROUT_MAX_FDB_ENTRIES=512",
+            "GROUT_MAX_CONNTRACKS=128",
+            "GROUT_PORT_QUEUE_SIZE=128"
+        ] - .Config.Env | length == 0) and
+        ([.Mounts[].Destination] | index("/dev/hugepages") == null and index("/dev/vfio") == null)
+    ' >/dev/null &&
+    $CONTAINER_ENGINE_CLI exec "$node" podman inspect controller | jq -e '
+        .[0].Args | index("--grout-tap-underlay") != null
+    ' >/dev/null &&
+    $CONTAINER_ENGINE_CLI exec "$node" podman exec grout /bin/sh -c 'test -c /dev/net/tun' &&
+    $CONTAINER_ENGINE_CLI exec "$node" podman exec --user frr frr grcli -e interface show
 }
 
 if [[ $# -lt 1 ]]; then
@@ -86,25 +90,37 @@ fi
 for NODE in $NODES; do
     log_info "Deploying to node: $NODE"
 
-    log_info "  Creating quadlet directory..."
-    $CONTAINER_ENGINE_CLI exec "$NODE" mkdir -p "$QUADLET_DIR"
+    load_image_to_node "$NODE" "$ROUTER_IMAGE"
 
-    for quadlet_file in "$SCRIPT_DIR"/quadlets/*.pod "$SCRIPT_DIR"/quadlets/*.container "$SCRIPT_DIR"/quadlets/*.volume; do
-        if [[ -f "$quadlet_file" ]]; then
-            QUADLET_NAME=$(basename "$quadlet_file")
-            log_info "    Copying $QUADLET_NAME"
-            $CONTAINER_ENGINE_CLI cp "$quadlet_file" "$NODE:$QUADLET_DIR/$QUADLET_NAME"
-        fi
-    done
-
-    log_info "  Reloading systemd daemon (triggers quadlet generation)..."
+    log_info "  Installing the bootstrap unit..."
+    $CONTAINER_ENGINE_CLI cp "$SCRIPT_DIR/openperouter-bootstrap.service" \
+        "$NODE:/etc/systemd/system/openperouter-bootstrap.service"
+    $CONTAINER_ENGINE_CLI exec "$NODE" bash -c "mkdir -p /etc/systemd/system/openperouter-bootstrap.service.d && \
+        printf '[Service]\nEnvironment=OPENPEROUTER_IMAGE=%s\n' '$ROUTER_IMAGE' \
+        > /etc/systemd/system/openperouter-bootstrap.service.d/image.conf"
     $CONTAINER_ENGINE_CLI exec "$NODE" systemctl daemon-reload
+    $CONTAINER_ENGINE_CLI exec "$NODE" systemctl enable openperouter-bootstrap.service
 
-    log_info "  Updating images and (re)starting pods..."
-    update_and_restart_routerpod "$NODE"
-    update_and_restart_controllerpod "$NODE"
+    # A redeploy is meant to be a reboot. Rebooting kind nodes is not
+    # practical, so emulate it: stop the runtime, then rerun bootstrap.
+    log_info "  Running bootstrap..."
+    $CONTAINER_ENGINE_CLI exec "$NODE" systemctl stop routerpod-pod.service controllerpod-pod.service 2>/dev/null || true
+    if ! $CONTAINER_ENGINE_CLI exec "$NODE" systemctl restart openperouter-bootstrap.service; then
+        log_error "Bootstrap failed on $NODE"
+        $CONTAINER_ENGINE_CLI exec "$NODE" journalctl -u openperouter-bootstrap.service --no-pager -n 50 || true
+        if [[ "${GROUT_TAP_FIXTURE:-false}" == true ]]; then
+            $CONTAINER_ENGINE_CLI exec "$NODE" journalctl -u grout.service -u frr.service -u controller.service --no-pager -n 100 || true
+        fi
+        exit 1
+    fi
 
-    log_info "  Services enabled automatically via quadlet [Install] sections"
+    if [[ "${GROUT_TAP_FIXTURE:-false}" == true ]]; then
+        if ! verify_grout_tap "$NODE"; then
+            log_error "Effective Grout TAP settings differ from the CI profile on $NODE"
+            $CONTAINER_ENGINE_CLI exec "$NODE" podman inspect grout controller
+            exit 1
+        fi
+    fi
 
     echo ""
 done

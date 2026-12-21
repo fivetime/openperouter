@@ -75,6 +75,12 @@ manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and Cust
 	$(CONTROLLER_GEN) rbac:roleName=nodemarker-role paths="./internal/controller/nodeindex/..." output:rbac:artifacts:config=config/rbac/.gen-tmp
 	mv config/rbac/.gen-tmp/role.yaml config/rbac/nodemarker_cluster_role.yaml
 	rm -rf config/rbac/.gen-tmp
+	$(CONTROLLER_GEN) rbac:roleName=webhook-role paths="./cmd/webhook/..." output:rbac:artifacts:config=config/rbac/.gen-tmp
+	mv config/rbac/.gen-tmp/role.yaml config/rbac/webhook_cluster_role.yaml
+	rm -rf config/rbac/.gen-tmp
+	$(CONTROLLER_GEN) rbac:roleName=certcontroller-role paths="./cmd/certcontroller/..." output:rbac:artifacts:config=config/certcontroller/.gen-tmp
+	mv config/certcontroller/.gen-tmp/role.yaml config/certcontroller/cluster_role.yaml
+	rm -rf config/certcontroller/.gen-tmp
 	# The following line generates operator/config/webhook/webhook/manifests.yaml
 	$(CONTROLLER_GEN) crd webhook paths="./api/..." paths="./config/..." output:crd:none output:webhook:artifacts:config=operator/config/webhook/webhook
 	cp config/crd/bases/*.yaml charts/openperouter/charts/crds/templates
@@ -112,6 +118,10 @@ test: fmt vet envtest $(LOCALBIN) kind-node-image-build docker-build ## Run test
 	done; \
 	$(CONTAINER_ENGINE) run --rm --privileged -v $$(pwd):/src -w /src --entrypoint /src/hack/integration_tests.sh $(KIND_NODE_IMG) $$RUNASROOT_TESTS
 
+.PHONY: e2etests-unit
+e2etests-unit: ## Run the unit tests of the e2etests module (no cluster required).
+	cd e2etests && go test ./pkg/... ./tests
+
 BENCHMARK_BASE ?= HEAD
 
 .PHONY: check-benchmark
@@ -126,6 +136,8 @@ build: manifests generate fmt vet ## Build manager binary.
 	go build -o bin/controller ./cmd/hostcontroller
 	go build -o bin/hostbridge ./cmd/hostbridge
 	go build -o bin/nodemarker ./cmd/nodemarker
+	go build -o bin/webhook ./cmd/webhook
+	go build -o bin/certcontroller ./cmd/certcontroller
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
@@ -256,6 +268,13 @@ deploy-hostmode: export KUSTOMIZE_LAYER=hostmode
 deploy-hostmode: kind deploy-cluster setup-hostmode deploy-controller ## Deploy cluster and controller in hostmode, then setup systemd services.
 	./systemdmode/deploy.sh $(KIND_CLUSTER_NAME)
 
+.PHONY: deploy-hostmode-grout
+deploy-hostmode-grout: export KUSTOMIZE_LAYER=hostmode-grout
+deploy-hostmode-grout: export GROUT_TAP_FIXTURE=true
+deploy-hostmode-grout: export ROUTER_IMAGE ?= quay.io/openperouter/router:main-grout
+deploy-hostmode-grout: kind deploy-cluster setup-hostmode deploy-controller ## Deploy cluster and controller in hostmode with the grout datapath, then setup systemd services.
+	./systemdmode/deploy.sh $(KIND_CLUSTER_NAME)
+
 .PHONY: setup-hostmode-boot
 setup-hostmode-boot: ## Setup node configuration for hostmode with static config files.
 	NODE_CONFIG_DIR=e2etests/systemd_static_suite/testdata ./systemdmode/setup_node_config.sh $(KIND_CLUSTER_NAME)
@@ -305,6 +324,8 @@ deploy-controller-cluster: kubectl kustomize ## Deploy controller to a specific 
 	KUBECONFIG=$(CLUSTER_KUBECONFIG) $(KUBECTL) -n ${NAMESPACE} delete ds controller || true
 	KUBECONFIG=$(CLUSTER_KUBECONFIG) $(KUBECTL) -n ${NAMESPACE} delete ds router || true
 	KUBECONFIG=$(CLUSTER_KUBECONFIG) $(KUBECTL) -n ${NAMESPACE} delete deployment nodemarker || true
+	KUBECONFIG=$(CLUSTER_KUBECONFIG) $(KUBECTL) -n ${NAMESPACE} delete deployment webhook --cascade=foreground || true
+	KUBECONFIG=$(CLUSTER_KUBECONFIG) $(KUBECTL) -n ${NAMESPACE} delete deployment certcontroller || true
 
 	# todo tweak loglevel
 	$(KUSTOMIZE) build config/$(KUSTOMIZE_LAYER) | KUBECONFIG=$(CLUSTER_KUBECONFIG) $(KUBECTL) apply -f -
@@ -664,8 +685,8 @@ operator-sdk: ## Download operator-sdk locally if necessary.
 bundle: manifests kustomize operator-sdk ## Generate bundle manifests and metadata, then validate generated files.
 	cd operator && $(OPERATOR_SDK) generate kustomize manifests --interactive=false -q
 	cd operator/config/pods && $(KUSTOMIZE) edit set image controller=$(IMG)
-	cd operator/config/webhook/backend && $(KUSTOMIZE) edit set image controller=$(IMG)
-	cd operator && $(KUSTOMIZE) build config/default | $(OPERATOR_SDK) generate bundle $(BUNDLE_GEN_FLAGS) --extra-service-accounts "controller,perouter" --package openperouter-operator
+	cd operator/config/webhook/backend && $(KUSTOMIZE) edit set image router=$(IMG)
+	cd operator && $(KUSTOMIZE) build config/default | $(OPERATOR_SDK) generate bundle $(BUNDLE_GEN_FLAGS) --extra-service-accounts "controller,nodemarker,perouter" --package openperouter-operator
 	hack/restore-csv-timestamp.sh $(CSV_FILE)
 	cd operator && $(OPERATOR_SDK) bundle validate ./bundle
 
@@ -725,7 +746,7 @@ deploy-operator-with-olm: export CSV_VERSION=0.0.0
 deploy-operator-with-olm: export KIND_WITH_REGISTRY=true
 deploy-operator-with-olm: bundle kustomize kind clab-cluster load-on-kind deploy-olm build-and-push-bundle-images ## deploys the operator with OLM instead of manifests
 	sed -i 's|image:.*|image: $(CATALOG_IMG)|' operator/config/olm-install/install-resources.yaml
-	sed -i 's#openperouter-system#$(NAMESPACE)#g' operator/config/olm-install/install-resources.yaml
+	sed -i "s#openperouter-system#$(NAMESPACE)#g" operator/config/olm-install/install-resources.yaml
 	$(KUSTOMIZE) build operator/config/olm-install | kubectl apply -f -
 	VERSION=$(CSV_VERSION) NAMESPACE=$(NAMESPACE) hack/wait-for-csv.sh
 

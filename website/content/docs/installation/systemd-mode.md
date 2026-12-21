@@ -12,18 +12,45 @@ OpenPERouter can run outside of Kubernetes as a systemd service using Podman Qua
 
 ## Prerequisites
 
-- Podman
+- Podman with Quadlet support. Grout uses Quadlet's `Notify=healthy` option.
 - systemd
+- The bootstrap and runtime router images available locally or through a registry reachable during startup. Missing images are pulled automatically.
 
 ## Setup
 
-Deploy the Quadlet unit files to `/etc/containers/systemd/` and start the service:
+OpenPERouter ships a small one-shot unit, `systemdmode/openperouter-bootstrap.service`. At every boot it runs the `/bootstrap` entry point of the router image, which renders the runtime Quadlets and FRR daemon settings from `/var/lib/openperouter/boot.yaml`, and then starts them. Only the bootstrap unit is enabled; the runtime units are started by it.
+
+Configure `/var/lib/openperouter/node-config.yaml` as described in
+[Node Configuration]({{< ref "../configuration/systemd-mode.md" >}}#node-configuration).
+Bootstrap does not create this file.
+
+For a custom router image, edit `OPENPEROUTER_IMAGE` in
+`systemdmode/openperouter-bootstrap.service` before installing the service file.
+Set `image` in `boot.yaml` to the runtime image.
 
 ```bash
-cp openperouter*.container /etc/containers/systemd/
-systemctl daemon-reload
-systemctl start openperouter
+install -m 0644 systemdmode/openperouter-bootstrap.service /etc/systemd/system/
+mkdir -p /var/lib/openperouter/configs
+install -m 0600 systemdmode/bootstrap/boot.yaml.example /var/lib/openperouter/boot.yaml
+# edit /var/lib/openperouter/boot.yaml
 ```
+
+For offline boot, preload both image references into the host's rootful Podman
+store with `sudo podman pull` while online or `sudo podman load -i <archive>`.
+If both settings use the same image reference, preload it once.
+
+```bash
+systemctl daemon-reload
+systemctl enable --now openperouter-bootstrap.service
+```
+
+### Redeploying
+
+Configuration and image changes take effect at the next boot: edit `boot.yaml` and reboot the host.
+
+For Grout, set `datapath: grout` and use a compatible runtime image such as `quay.io/openperouter/router:main-grout` in `boot.yaml`. Set the bootstrap service’s `OPENPEROUTER_IMAGE` to the same Grout image. It includes `/bootstrap`. Provision hugepages, TUN, and applicable VFIO devices for production. Check `systemctl status grout.service` and `podman exec grout grcli -e` after boot. Fix missing host prerequisites and reboot the node. A datapath change also requires a node reboot.
+
+Before upgrading, move local overrides out of `/etc/containers/systemd/openperouter/`, which bootstrap wipes on each successful configuration render. Put container overrides in the corresponding `.container.d` directory under `/etc/containers/systemd/` and service overrides under `/etc/systemd/system/`. Verify that your Quadlet generator discovers the overrides from the new location. The old generated `/var/lib/openperouter/frr/daemons` is unused and can be removed after upgrading.
 
 ## Configuration
 
@@ -33,7 +60,7 @@ See the [Systemd Mode configuration guide]({{< ref "../configuration/systemd-mod
 
 When running OpenPERouter on the host via systemd, the Kubernetes cluster still needs a lightweight component: the **hostbridge** DaemonSet. The hostbridge pod runs on each node and exports API server credentials and configuration to the host, allowing the systemd-managed OpenPERouter to connect back to the Kubernetes API.
 
-In this mode, the controller and router DaemonSets are **not** deployed -- they are replaced by the systemd-managed processes. The nodemarker runs in webhook-only mode.
+In this mode, the controller and router DaemonSets are **not** deployed -- they are replaced by the systemd-managed processes. The nodemarker is not deployed either, because node indexes come from the local node configuration. The admission webhook and its certificate controller still run in the cluster.
 
 ### Helm
 
@@ -50,7 +77,7 @@ openperouter:
   hostmode: true
 ```
 
-This deploys only the hostbridge DaemonSet and the nodemarker (in webhook-only mode), skipping the controller and router.
+This deploys only the hostbridge DaemonSet, the admission webhook and the certificate controller, skipping the controller, router and nodemarker.
 
 ### Kustomize
 
@@ -63,7 +90,16 @@ resources:
   - github.com/openperouter/openperouter/config/hostmode?ref=main
 ```
 
-This overlay includes the hostbridge DaemonSet and the nodemarker, but not the controller or router.
+This overlay includes the hostbridge DaemonSet, the admission webhook and the certificate controller, but not the controller, router or nodemarker.
+
+For the Grout datapath, use the `hostmode-grout` overlay instead, which also configures the admission webhook to accept Grout-only configuration such as L2Trunks:
+
+```yaml
+namespace: openperouter-system
+
+resources:
+  - github.com/openperouter/openperouter/config/hostmode-grout?ref=main
+```
 
 ### Operator
 
