@@ -283,6 +283,10 @@ spec:
         resources:
           {{- toYaml . | nindent 12 }}
         {{- end }}
+      {{- /* fivetime: extra router containers from values (frr_exporter). */}}
+      {{- with .Values.openperouter.frr.extraContainers }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
       {{- if eq .Values.openperouter.datapath "grout" }}
       - name: grout
         securityContext:
