@@ -16,6 +16,7 @@ var (
 	underlayGVK      = schema.GroupVersionKind{Group: group, Version: version, Kind: "Underlay"}
 	l2vniGVK         = schema.GroupVersionKind{Group: group, Version: version, Kind: "L2VNI"}
 	l3vniGVK         = schema.GroupVersionKind{Group: group, Version: version, Kind: "L3VNI"}
+	l3vpnGVK         = schema.GroupVersionKind{Group: group, Version: version, Kind: "L3VPN"}
 	l3passthroughGVK = schema.GroupVersionKind{Group: group, Version: version, Kind: "L3Passthrough"}
 	rawFRRConfigGVK  = schema.GroupVersionKind{Group: group, Version: version, Kind: "RawFRRConfig"}
 )
@@ -432,6 +433,40 @@ func TestValidateSuccessful(t *testing.T) {
 			}),
 		},
 		{
+			name: "Underlay with valid IPv4 routerIDCIDR",
+			gvk:  underlayGVK,
+			obj: newUnstructured("Underlay", map[string]any{
+				"asn":          int64(65000),
+				"routerIDCIDR": "172.16.0.0/16",
+				"interfaces": []any{
+					map[string]any{
+						"type":          "NetworkDevice",
+						"networkDevice": map[string]any{"interfaceName": "eth0"},
+					},
+				},
+				"neighbors": []any{
+					map[string]any{
+						"address": "192.168.1.1",
+						"asn":     int64(65001),
+					},
+				},
+			}),
+		},
+		{
+			name: "L2VNI with valid dual-stack gatewayIPs",
+			gvk:  l2vniGVK,
+			obj: newUnstructured("L2VNI", map[string]any{
+				"vni":        int64(100),
+				"gatewayIPs": []any{"10.0.0.1/24", "fd00::1/64"},
+				"routingDomain": map[string]any{
+					"type": "L3VNI",
+					"l3vni": map[string]any{
+						"name": "test-l3vni",
+					},
+				},
+			}),
+		},
+		{
 			name: "L2VNI with LinuxBridge External lifecycle and name set",
 			gvk:  l2vniGVK,
 			obj: newUnstructured("L2VNI", map[string]any{
@@ -668,6 +703,21 @@ func TestValidateFailure(t *testing.T) {
 				},
 			}),
 			errSubstr: "type/config mismatch",
+		},
+		{
+			name: "L2VNI, gatewayIPs, when set it must contain at least one item",
+			gvk:  l2vniGVK,
+			obj: newUnstructured("L2VNI", map[string]any{
+				"gatewayIPs": []string{},
+				"vni":        100,
+				"routingDomain": map[string]any{
+					"type": "L3VNI",
+					"l3vni": map[string]any{
+						"name": "test-l3vni",
+					},
+				},
+			}),
+			errSubstr: "spec.gatewayIPs in body should have at least 1 items",
 		},
 		{
 			name: "Underlay interface type CNI without cniDevice",
@@ -1118,6 +1168,136 @@ func TestValidateErrorCases(t *testing.T) {
 			t.Errorf("expected 'spec is required' error, got: %v", errs)
 		}
 	})
+}
+
+func TestValidateUpdates(t *testing.T) {
+	t.Run("should succeed given no objects", func(t *testing.T) {
+		if errs := ValidateUpdate(context.Background(), nil, nil, l2vniGVK); errs != nil {
+			t.Fatalf("expected no error, but got: [%v]", errs)
+		}
+	})
+	tests := []struct {
+		description string
+		gvk         schema.GroupVersionKind
+		oldSpec     map[string]any
+		newSpec     map[string]any
+		wantError   string
+	}{
+		{
+			description: "L3VNI change vrf rejected",
+			gvk:         l3vniGVK,
+			oldSpec: map[string]any{
+				"vrf": "red",
+				"vni": int64(100),
+			},
+			newSpec: map[string]any{
+				"vrf": "blue",
+				"vni": int64(100),
+			},
+			wantError: "vrf is immutable",
+		},
+		{
+			description: "L3VPN change vrf rejected",
+			gvk:         l3vpnGVK,
+			oldSpec: map[string]any{
+				"vrf":              "red",
+				"rdAssignedNumber": int64(100),
+				"importRTs":        []any{"65000:100"},
+			},
+			newSpec: map[string]any{
+				"vrf":              "blue",
+				"rdAssignedNumber": int64(100),
+				"importRTs":        []any{"65000:100"},
+			},
+			wantError: "vrf is immutable",
+		},
+		{
+			description: "L2VNI linux bridge name change rejected",
+			gvk:         l2vniGVK,
+			oldSpec:     hostMasterSpec("LinuxBridge", "br0"),
+			newSpec:     hostMasterSpec("LinuxBridge", "br1"),
+			wantError:   "name is immutable",
+		},
+		{
+			description: "L2VNI ovs bridge name change rejected",
+			gvk:         l2vniGVK,
+			oldSpec:     hostMasterSpec("OVSBridge", "br0"),
+			newSpec:     hostMasterSpec("OVSBridge", "br1"),
+			wantError:   "name is immutable",
+		},
+		{
+			description: "L2VNI bridge type change rejected",
+			gvk:         l2vniGVK,
+			oldSpec:     hostMasterSpec("LinuxBridge", "br0"),
+			newSpec:     hostMasterSpec("OVSBridge", "br0"),
+			wantError:   "type is immutable",
+		},
+		{
+			description: "L2VNI hostMaster can be added on update",
+			gvk:         l2vniGVK,
+			oldSpec:     map[string]any{"vni": 100},
+			newSpec:     hostMasterSpec("OVSBridge", "br0"),
+		},
+		{
+			description: "L2VNI hostMaster removal rejected",
+			gvk:         l2vniGVK,
+			oldSpec:     hostMasterSpec("LinuxBridge", "br0"),
+			newSpec:     map[string]any{"vni": 100},
+			wantError:   "hostMaster cannot be unset once set",
+		},
+		{
+			description: "L2VNI without hostMaster remains valid on update",
+			gvk:         l2vniGVK,
+			oldSpec:     map[string]any{"vni": 100},
+			newSpec:     map[string]any{"vni": 100, "vxlanPort": int64(4790)},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			newObj := newUnstructured(tc.gvk.Kind, tc.newSpec)
+			oldObj := newUnstructured(tc.gvk.Kind, tc.oldSpec)
+			if err := ApplyDefaults(newObj, tc.gvk); err != nil {
+				t.Fatalf("ApplyDefaults on new obj failed: %v", err)
+			}
+			if err := ApplyDefaults(oldObj, tc.gvk); err != nil {
+				t.Fatalf("ApplyDefaults on old obj failed: %v", err)
+			}
+			errs := ValidateUpdate(context.Background(), newObj, oldObj, tc.gvk)
+			if tc.wantError == "" && len(errs) != 0 {
+				t.Fatalf("expected no error, but got: [%v]", errs)
+			}
+			if tc.wantError != "" && len(errs) == 0 {
+				t.Fatalf("expected error [%v], but got none", tc.wantError)
+			}
+			for _, e := range errs {
+				if !strings.Contains(e.Error(), tc.wantError) {
+					t.Fatalf("expected error containing %q, got: %v", tc.wantError, errs)
+				}
+			}
+		})
+	}
+}
+
+func hostMasterSpec(hmType, name string) map[string]any {
+	var hmConfig string
+	switch hmType {
+	case "LinuxBridge":
+		hmConfig = "linuxBridge"
+	case "OVSBridge":
+		hmConfig = "ovsBridge"
+	default:
+		panic("invalid bridge type")
+	}
+	return map[string]any{
+		"vni": 100,
+		"hostMaster": map[string]any{
+			"type": hmType,
+			hmConfig: map[string]any{
+				"name":      name,
+				"lifecycle": "External",
+			},
+		},
+	}
 }
 
 func newUnstructured(kind string, spec map[string]any) *unstructured.Unstructured {

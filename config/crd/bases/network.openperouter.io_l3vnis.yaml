@@ -56,8 +56,12 @@ spec:
                   exportRTs are the Route Targets to be used for exporting routes.
                   RouteTarget defines a BGP Extended Community for route filtering.
                 items:
-                  description: RouteTarget defines a BGP Extended Community for route
-                    filtering.
+                  description: |-
+                    RouteTarget defines a BGP Extended Community for route filtering.
+
+                    Supports two formats per RFC 4360:
+                      - ASN:NN   (e.g. "64514:100")        where ASN is a 2- or 4-byte ASN (<= 4294967295)
+                      - IP:NN    (e.g. "192.168.1.1:100")  where IP is a valid IPv4 address
                   maxLength: 21
                   type: string
                 maxItems: 100
@@ -126,8 +130,12 @@ spec:
                   importRTs are the Route Targets to be used for importing routes.
                   RouteTarget defines a BGP Extended Community for route filtering.
                 items:
-                  description: RouteTarget defines a BGP Extended Community for route
-                    filtering.
+                  description: |-
+                    RouteTarget defines a BGP Extended Community for route filtering.
+
+                    Supports two formats per RFC 4360:
+                      - ASN:NN   (e.g. "64514:100")        where ASN is a 2- or 4-byte ASN (<= 4294967295)
+                      - IP:NN    (e.g. "192.168.1.1:100")  where IP is a valid IPv4 address
                   maxLength: 21
                   type: string
                 maxItems: 100
@@ -207,12 +215,17 @@ spec:
                 minimum: 1
                 type: integer
               vrf:
-                description: vrf is the name of the linux VRF to be used inside the
-                  PERouter namespace.
+                description: |-
+                  vrf is the name of the linux VRF to be used inside the PERouter namespace.
+                  Immutable once set, to change it recreate the object using different value.
                 maxLength: 15
                 minLength: 1
                 pattern: ^[a-zA-Z][a-zA-Z0-9_-]*$
                 type: string
+                x-kubernetes-validations:
+                - message: vrf is immutable; delete and recreate the object to change
+                    it
+                  rule: self == oldSelf
               vxlanPort:
                 default: 4789
                 description: vxlanPort is the port to be used for VXLan encapsulation.
